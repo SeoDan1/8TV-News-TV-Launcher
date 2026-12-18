@@ -20,6 +20,7 @@
         android:label="8TV News Live"
         android:icon="@drawable/ic_launcher"
         android:banner="@drawable/tv_banner"
+        android:hardwareAccelerated="true"
         android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
 
         <activity
