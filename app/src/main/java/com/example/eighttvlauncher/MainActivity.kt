@@ -27,6 +27,7 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.Button
 import android.widget.FrameLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import java.io.BufferedReader
@@ -38,7 +39,7 @@ import kotlin.concurrent.thread
 
 class MainActivity : Activity() {
 
-    private val tag = "8TVLauncher"
+    private val logTag = "8TVLauncher"
     private val channelId = "UCJZTvwnKU0PBH4dhDJkFyZw"
     private val livePageUrl = "https://www.youtube.com/channel/$channelId/live"
     private val fallbackUrl = "https://www.youtube.com/channel/$channelId/streams"
@@ -61,8 +62,8 @@ class MainActivity : Activity() {
     @Volatile
     private var currentVideoId: String? = null
 
-    private lateinit var rootLayout: FrameLayout
-    private lateinit var statusView: TextView
+    private var rootLayout: FrameLayout? = null
+    private var statusView: TextView? = null
     private var playerContainer: FrameLayout? = null
     private var webView: WebView? = null
     private var customView: View? = null
@@ -70,7 +71,7 @@ class MainActivity : Activity() {
 
     private val timeoutRunnable = Runnable {
         if (!hasFinishedFetch.compareAndSet(false, true)) return@Runnable
-        Log.w(tag, "Hard timeout hit after 7s; launching fallback")
+        Log.w(logTag, "Hard timeout hit after 7s; launching fallback")
         disconnectActiveConnectionAsync()
         openInYouTubeAndFinish(
             url = fallbackUrl,
@@ -83,199 +84,245 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        enterFullscreen()
+        try {
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
-        rootLayout = FrameLayout(this).apply {
-            setBackgroundColor(Color.parseColor("#141824"))
-        }
+            val root = FrameLayout(this).apply {
+                setBackgroundColor(Color.parseColor("#141824"))
+            }
 
-        val pad = dp(32)
-        statusView = TextView(this).apply {
-            text = "Connecting to 8TV Mandarin News..."
-            textSize = 24f
-            gravity = Gravity.CENTER
-            setTextColor(Color.WHITE)
-            setPadding(pad, pad, pad, pad)
-        }
-        rootLayout.addView(
-            statusView,
-            FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT
+            val pad = dp(32)
+            val status = TextView(this).apply {
+                text = "Connecting to 8TV Mandarin News..."
+                textSize = 24f
+                gravity = Gravity.CENTER
+                setTextColor(Color.WHITE)
+                setPadding(pad, pad, pad, pad)
+            }
+            root.addView(
+                status,
+                FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT
+                )
             )
-        )
-        setContentView(rootLayout)
 
-        mainHandler.postDelayed(timeoutRunnable, 7_000L)
+            rootLayout = root
+            statusView = status
+            setContentView(root)
 
-        thread(isDaemon = true) {
-            val result = fetchCurrentLiveVideoId()
-            runOnUiThread {
-                if (isFinishing || isDestroyed) return@runOnUiThread
-                if (!hasFinishedFetch.compareAndSet(false, true)) return@runOnUiThread
-                mainHandler.removeCallbacks(timeoutRunnable)
+            // Defer fullscreen until after setContentView and view attachment
+            window.decorView.post { enterFullscreen() }
 
-                if (result.videoId != null) {
-                    currentVideoId = result.videoId
-                    startWebViewPlayer(result.videoId)
-                } else {
-                    Log.w(tag, "Fallback triggered: ${result.reason}")
-                    openInYouTubeAndFinish(
-                        url = fallbackUrl,
-                        toastMessage = "${result.reason} — opening 8TV News channel."
-                    )
+            mainHandler.postDelayed(timeoutRunnable, 7_000L)
+
+            thread(isDaemon = true) {
+                val result = fetchCurrentLiveVideoId()
+                runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    if (!hasFinishedFetch.compareAndSet(false, true)) return@runOnUiThread
+                    mainHandler.removeCallbacks(timeoutRunnable)
+
+                    if (result.videoId != null) {
+                        currentVideoId = result.videoId
+                        startWebViewPlayer(result.videoId)
+                    } else {
+                        Log.w(logTag, "Fallback triggered: ${result.reason}")
+                        openInYouTubeAndFinish(
+                            url = fallbackUrl,
+                            toastMessage = "${result.reason} — opening 8TV News channel."
+                        )
+                    }
                 }
             }
+        } catch (t: Throwable) {
+            Log.e(logTag, "Fatal error in onCreate", t)
+            showFatalError(t)
+        }
+    }
+
+    private fun showFatalError(t: Throwable) {
+        try {
+            val pad = dp(20)
+            val tv = TextView(this).apply {
+                text = "Launch error:\n\n${Log.getStackTraceString(t)}"
+                textSize = 13f
+                setTextColor(Color.WHITE)
+                setPadding(pad, pad, pad, pad)
+                setTextIsSelectable(true)
+            }
+            val scroll = ScrollView(this).apply {
+                setBackgroundColor(Color.parseColor("#141824"))
+                addView(tv)
+            }
+            setContentView(scroll)
+        } catch (_: Throwable) {
         }
     }
 
     @SuppressLint("SetJavaScriptEnabled")
     private fun startWebViewPlayer(videoId: String) {
-        statusView.text = "Loading player..."
+        val root = rootLayout ?: return
+        statusView?.text = "Loading player..."
 
-        val container = FrameLayout(this).apply {
-            setBackgroundColor(Color.BLACK)
-        }
+        var createdWebView: WebView? = null
+        try {
+            val container = FrameLayout(this).apply {
+                setBackgroundColor(Color.BLACK)
+            }
 
-        val wv = WebView(this).apply {
-            setBackgroundColor(Color.BLACK)
-            isFocusable = true
-            isFocusableInTouchMode = true
+            val wv = WebView(this).apply {
+                setBackgroundColor(Color.BLACK)
+                isFocusable = true
+                isFocusableInTouchMode = true
 
-            settings.javaScriptEnabled = true
-            settings.domStorageEnabled = true
-            settings.mediaPlaybackRequiresUserGesture = false
-            settings.loadWithOverviewMode = true
-            settings.useWideViewPort = true
+                settings.javaScriptEnabled = true
+                settings.domStorageEnabled = true
+                settings.mediaPlaybackRequiresUserGesture = false
+                settings.loadWithOverviewMode = true
+                settings.useWideViewPort = true
 
-            CookieManager.getInstance().setAcceptCookie(true)
-            CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
+                try {
+                    val cm = CookieManager.getInstance()
+                    cm.setAcceptCookie(true)
+                    cm.setAcceptThirdPartyCookies(this, true)
+                } catch (t: Throwable) {
+                    Log.w(logTag, "CookieManager init skipped", t)
+                }
 
-            addJavascriptInterface(PlayerBridge(videoId), "AndroidBridge")
+                addJavascriptInterface(PlayerBridge(videoId), "AndroidBridge")
 
-            webChromeClient = object : WebChromeClient() {
-                override fun onShowCustomView(view: View?, callback: CustomViewCallback?) {
-                    if (view == null) {
-                        callback?.onCustomViewHidden()
-                        return
-                    }
-                    if (customView != null) {
-                        callback?.onCustomViewHidden()
-                        return
-                    }
-                    customView = view
-                    customViewCallback = callback
-                    playerContainer?.visibility = View.GONE
-                    rootLayout.addView(
-                        view,
-                        FrameLayout.LayoutParams(
-                            ViewGroup.LayoutParams.MATCH_PARENT,
-                            ViewGroup.LayoutParams.MATCH_PARENT
+                webChromeClient = object : WebChromeClient() {
+                    override fun onShowCustomView(view: View?, callback: CustomViewCallback?) {
+                        val host = rootLayout
+                        if (view == null || host == null || customView != null) {
+                            callback?.onCustomViewHidden()
+                            return
+                        }
+                        customView = view
+                        customViewCallback = callback
+                        playerContainer?.visibility = View.GONE
+                        host.addView(
+                            view,
+                            FrameLayout.LayoutParams(
+                                ViewGroup.LayoutParams.MATCH_PARENT,
+                                ViewGroup.LayoutParams.MATCH_PARENT
+                            )
                         )
-                    )
-                    enterFullscreen()
+                        window.decorView.post { enterFullscreen() }
+                    }
+
+                    override fun onHideCustomView() {
+                        hideCustomView()
+                    }
                 }
 
-                override fun onHideCustomView() {
-                    hideCustomView()
-                }
-            }
+                webViewClient = object : WebViewClient() {
+                    override fun shouldOverrideUrlLoading(
+                        view: WebView?,
+                        request: WebResourceRequest?
+                    ): Boolean {
+                        val target = request?.url?.toString() ?: return false
+                        return handleExternalNavigation(target)
+                    }
 
-            webViewClient = object : WebViewClient() {
-                override fun shouldOverrideUrlLoading(
-                    view: WebView?,
-                    request: WebResourceRequest?
-                ): Boolean {
-                    val target = request?.url?.toString() ?: return false
-                    return handleExternalNavigation(target)
-                }
+                    @Deprecated("Deprecated in Java")
+                    override fun shouldOverrideUrlLoading(view: WebView?, url: String?): Boolean {
+                        return if (url != null) handleExternalNavigation(url) else false
+                    }
 
-                @Deprecated("Deprecated in Java")
-                override fun shouldOverrideUrlLoading(view: WebView?, url: String?): Boolean {
-                    return if (url != null) handleExternalNavigation(url) else false
-                }
-
-                override fun onReceivedError(
-                    view: WebView?,
-                    request: WebResourceRequest?,
-                    error: WebResourceError?
-                ) {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && request?.isForMainFrame == true) {
-                        val desc = error?.description?.toString() ?: "WebView error"
-                        Log.e(this@MainActivity.tag, "Main-frame WebView error: $desc")
-                        openInYouTubeAndFinish(
-                            url = "https://www.youtube.com/watch?v=$videoId",
-                            toastMessage = "Player error — opening YouTube app."
-                        )
+                    override fun onReceivedError(
+                        view: WebView?,
+                        request: WebResourceRequest?,
+                        error: WebResourceError?
+                    ) {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && request?.isForMainFrame == true) {
+                            val desc = error?.description?.toString() ?: "WebView error"
+                            Log.e(logTag, "Main-frame WebView error: $desc")
+                            openInYouTubeAndFinish(
+                                url = "https://www.youtube.com/watch?v=$videoId",
+                                toastMessage = "Player error — opening YouTube app."
+                            )
+                        }
                     }
                 }
             }
-        }
+            createdWebView = wv
 
-        val fallbackBtn = Button(this).apply {
-            text = "Open in YouTube"
-            textSize = 13f
-            isAllCaps = false
-            setTextColor(Color.WHITE)
-            setPadding(dp(14), dp(8), dp(14), dp(8))
-            isFocusable = true
-            minHeight = 0
-            minimumHeight = 0
-            minWidth = 0
-            minimumWidth = 0
-            applyButtonStyle(this, false)
-            setOnFocusChangeListener { v, hasFocus ->
-                applyButtonStyle(v as Button, hasFocus)
+            val fallbackBtn = Button(this).apply {
+                text = "Open in YouTube"
+                textSize = 13f
+                isAllCaps = false
+                setTextColor(Color.WHITE)
+                setPadding(dp(14), dp(8), dp(14), dp(8))
+                isFocusable = true
+                minHeight = 0
+                minimumHeight = 0
+                minWidth = 0
+                minimumWidth = 0
+                applyButtonStyle(this, false)
+                setOnFocusChangeListener { v, hasFocus ->
+                    applyButtonStyle(v as Button, hasFocus)
+                }
+                setOnClickListener {
+                    val targetUrl = currentVideoId?.let {
+                        "https://www.youtube.com/watch?v=$it"
+                    } ?: fallbackUrl
+                    openInYouTubeAndFinish(targetUrl)
+                }
             }
-            setOnClickListener {
-                val targetUrl = currentVideoId?.let {
-                    "https://www.youtube.com/watch?v=$it"
-                } ?: fallbackUrl
-                openInYouTubeAndFinish(targetUrl)
-            }
-        }
 
-        container.addView(
-            wv,
-            FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT
+            container.addView(
+                wv,
+                FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT
+                )
             )
-        )
-        container.addView(
-            fallbackBtn,
-            FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                Gravity.TOP or Gravity.END
-            ).apply {
-                setMargins(dp(16), dp(16), dp(16), dp(16))
-            }
-        )
-
-        rootLayout.removeAllViews()
-        rootLayout.setBackgroundColor(Color.BLACK)
-        rootLayout.addView(
-            container,
-            FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT
+            container.addView(
+                fallbackBtn,
+                FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    Gravity.TOP or Gravity.END
+                ).apply {
+                    setMargins(dp(16), dp(16), dp(16), dp(16))
+                }
             )
-        )
 
-        playerContainer = container
-        webView = wv
+            wv.loadDataWithBaseURL(
+                "$embedOrigin/",
+                buildEmbedHtml(videoId),
+                "text/html",
+                "utf-8",
+                null
+            )
 
-        wv.loadDataWithBaseURL(
-            "$embedOrigin/",
-            buildEmbedHtml(videoId),
-            "text/html",
-            "utf-8",
-            null
-        )
-        wv.requestFocus()
-        enterFullscreen()
+            root.removeAllViews()
+            root.setBackgroundColor(Color.BLACK)
+            root.addView(
+                container,
+                FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT
+                )
+            )
+
+            playerContainer = container
+            webView = wv
+            wv.requestFocus()
+            window.decorView.post { enterFullscreen() }
+        } catch (t: Throwable) {
+            Log.e(logTag, "WebView init failed", t)
+            try {
+                createdWebView?.destroy()
+            } catch (_: Throwable) {
+            }
+            openInYouTubeAndFinish(
+                url = "https://www.youtube.com/watch?v=$videoId",
+                toastMessage = "WebView failed (${t.javaClass.simpleName}) — opening YouTube."
+            )
+        }
     }
 
     private fun buildEmbedHtml(videoId: String): String {
@@ -340,12 +387,12 @@ class MainActivity : Activity() {
     private inner class PlayerBridge(private val videoId: String) {
         @JavascriptInterface
         fun onPlayerReady() {
-            Log.d(tag, "YouTube IFrame player ready for videoId=$videoId")
+            Log.d(logTag, "YouTube IFrame player ready for videoId=$videoId")
         }
 
         @JavascriptInterface
         fun onPlayerError(code: Int) {
-            Log.w(tag, "YouTube IFrame player error code=$code")
+            Log.w(logTag, "YouTube IFrame player error code=$code")
             runOnUiThread {
                 if (isFinishing || isDestroyed) return@runOnUiThread
                 val reason = when (code) {
@@ -378,40 +425,47 @@ class MainActivity : Activity() {
 
     private fun hideCustomView() {
         val view = customView ?: return
-        rootLayout.removeView(view)
+        rootLayout?.removeView(view)
         customView = null
         playerContainer?.visibility = View.VISIBLE
         customViewCallback?.onCustomViewHidden()
         customViewCallback = null
-        enterFullscreen()
+        window.decorView.post { enterFullscreen() }
     }
 
     private fun enterFullscreen() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            window.setDecorFitsSystemWindows(false)
-            window.insetsController?.let { controller ->
-                controller.hide(
-                    WindowInsets.Type.statusBars() or WindowInsets.Type.navigationBars()
+        if (isFinishing || isDestroyed) return
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                window.setDecorFitsSystemWindows(false)
+                window.insetsController?.let { controller ->
+                    controller.hide(
+                        WindowInsets.Type.statusBars() or WindowInsets.Type.navigationBars()
+                    )
+                    controller.systemBarsBehavior =
+                        WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                }
+            } else {
+                @Suppress("DEPRECATION")
+                window.decorView.systemUiVisibility = (
+                    View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                        or View.SYSTEM_UI_FLAG_FULLSCREEN
+                        or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                        or View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                        or View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                        or View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
                 )
-                controller.systemBarsBehavior =
-                    WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
             }
-        } else {
-            @Suppress("DEPRECATION")
-            window.decorView.systemUiVisibility = (
-                View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
-                    or View.SYSTEM_UI_FLAG_FULLSCREEN
-                    or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
-                    or View.SYSTEM_UI_FLAG_LAYOUT_STABLE
-                    or View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
-                    or View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
-            )
+        } catch (t: Throwable) {
+            Log.w(logTag, "Fullscreen skipped", t)
         }
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        if (hasFocus) enterFullscreen()
+        if (hasFocus) {
+            window.decorView.post { enterFullscreen() }
+        }
     }
 
     override fun onPause() {
@@ -422,7 +476,7 @@ class MainActivity : Activity() {
     override fun onResume() {
         super.onResume()
         webView?.onResume()
-        enterFullscreen()
+        window.decorView.post { enterFullscreen() }
     }
 
     @Deprecated("Deprecated in Java")
@@ -487,7 +541,7 @@ class MainActivity : Activity() {
     private fun updateStatus(message: String) {
         runOnUiThread {
             if (!hasFinishedFetch.get() && !isFinishing && !isDestroyed) {
-                statusView.text = message
+                statusView?.text = message
             }
         }
     }
@@ -512,7 +566,7 @@ class MainActivity : Activity() {
 
             val code = conn.responseCode
             val finalUrl = conn.url.toString()
-            Log.d(tag, "HTTP $code, finalUrl=$finalUrl")
+            Log.d(logTag, "HTTP $code, finalUrl=$finalUrl")
 
             if (code !in 200..299) {
                 return FetchResult(null, "HTTP $code")
@@ -563,7 +617,7 @@ class MainActivity : Activity() {
                 FetchResult(null, "Live ID not found (${totalChars / 1024} KB read)")
             }
         } catch (t: Throwable) {
-            Log.e(tag, "Fetch error", t)
+            Log.e(logTag, "Fetch error", t)
             FetchResult(null, "${t.javaClass.simpleName}: ${t.message ?: "error"}")
         } finally {
             activeConn = null
@@ -587,7 +641,6 @@ class MainActivity : Activity() {
 
     private fun openInYouTube(url: String) {
         val uri = Uri.parse(url)
-        // Swap or add "org.smarttube.stable" if you prefer SmartTube
         val packages = listOf(
             "com.google.android.youtube.tv",
             "com.google.android.youtube"
@@ -601,7 +654,7 @@ class MainActivity : Activity() {
                     }
                 )
                 return
-            } catch (_: ActivityNotFoundException) {
+            } catch (_: Exception) {
             }
         }
         try {
@@ -610,7 +663,7 @@ class MainActivity : Activity() {
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 }
             )
-        } catch (_: ActivityNotFoundException) {
+        } catch (_: Exception) {
             Toast.makeText(
                 this,
                 "No YouTube or browser app found on this device.",
