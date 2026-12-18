@@ -203,7 +203,7 @@ class MainActivity : Activity() {
                 ) {
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && request?.isForMainFrame == true) {
                         val desc = error?.description?.toString() ?: "WebView error"
-                        Log.e(tag, "Main-frame WebView error: $desc")
+                        Log.e(this@MainActivity.tag, "Main-frame WebView error: $desc")
                         openInYouTubeAndFinish(
                             url = "https://www.youtube.com/watch?v=$videoId",
                             toastMessage = "Player error — opening YouTube app."
