@@ -2,7 +2,6 @@ package com.example.eighttvlauncher
 
 import android.annotation.SuppressLint
 import android.app.Activity
-import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
@@ -27,23 +26,44 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.Button
 import android.widget.FrameLayout
+import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import java.io.BufferedReader
 import java.io.InputStreamReader
+import java.net.ConnectException
 import java.net.HttpURLConnection
+import java.net.SocketException
 import java.net.URL
+import java.net.UnknownHostException
+import java.text.SimpleDateFormat
+import java.util.Calendar
+import java.util.Date
+import java.util.Locale
+import java.util.TimeZone
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.concurrent.thread
 
 class MainActivity : Activity() {
+
+    companion object {
+        const val EXTRA_FROM_BOOT = "from_boot"
+    }
 
     private val logTag = "8TVLauncher"
     private val channelId = "UCJZTvwnKU0PBH4dhDJkFyZw"
     private val livePageUrl = "https://www.youtube.com/channel/$channelId/live"
     private val fallbackUrl = "https://www.youtube.com/channel/$channelId/streams"
     private val embedOrigin = "https://seodan1.github.io"
+
+    private val malaysiaTz = TimeZone.getTimeZone("Asia/Kuala_Lumpur")
+    private val cutoffHourMyt = 20 // 8:00 PM MYT
+    private val fetchTimeoutMs = 7_000L
+    private val retryIntervalMs = 15_000L
+    private val bootWifiRetryMs = 10_000L
+    private val maxBootWifiRetries = 3
 
     private val canonicalRegex = Regex(
         """<link\s+rel="canonical"\s+href="https://www\.youtube\.com/watch\?v=([a-zA-Z0-9_-]{11})["']"""
@@ -54,7 +74,7 @@ class MainActivity : Activity() {
     private val redirectVideoIdRegex = Regex("""[?&]v=([a-zA-Z0-9_-]{11})""")
 
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val hasFinishedFetch = AtomicBoolean(false)
+    private val checkAttempt = AtomicInteger(0)
     private val hasOpenedExternal = AtomicBoolean(false)
 
     @Volatile
@@ -62,83 +82,268 @@ class MainActivity : Activity() {
     @Volatile
     private var currentVideoId: String? = null
 
+    private var fromBoot = false
+    private var bootWifiRetries = 0
+    private var isResumed = false
+
+    private var activeTimeout: Runnable? = null
+    private var activeRetry: Runnable? = null
+    private var activeCountdown: Runnable? = null
+
     private var rootLayout: FrameLayout? = null
+    private var waitingContainer: LinearLayout? = null
     private var statusView: TextView? = null
+    private var detailView: TextView? = null
+    private var checkNowBtn: Button? = null
     private var playerContainer: FrameLayout? = null
     private var webView: WebView? = null
     private var customView: View? = null
     private var customViewCallback: WebChromeClient.CustomViewCallback? = null
 
-    private val timeoutRunnable = Runnable {
-        if (!hasFinishedFetch.compareAndSet(false, true)) return@Runnable
-        Log.w(logTag, "Hard timeout hit after 7s; launching fallback")
-        disconnectActiveConnectionAsync()
-        openInYouTubeAndFinish(
-            url = fallbackUrl,
-            toastMessage = "Timed out finding live link — opening 8TV News channel."
-        )
-    }
-
-    private data class FetchResult(val videoId: String?, val reason: String)
+    private data class FetchResult(
+        val videoId: String?,
+        val reason: String,
+        val isNetworkError: Boolean = false
+    )
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
         try {
+            fromBoot = intent?.getBooleanExtra(EXTRA_FROM_BOOT, false) ?: false
             window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
             val root = FrameLayout(this).apply {
                 setBackgroundColor(Color.parseColor("#141824"))
             }
+            rootLayout = root
 
-            val pad = dp(32)
-            val status = TextView(this).apply {
-                text = "Connecting to 8TV Mandarin News..."
-                textSize = 24f
-                gravity = Gravity.CENTER
-                setTextColor(Color.WHITE)
-                setPadding(pad, pad, pad, pad)
-            }
+            val waiting = buildWaitingContainer()
+            waitingContainer = waiting
             root.addView(
-                status,
+                waiting,
                 FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.MATCH_PARENT
                 )
             )
 
-            rootLayout = root
-            statusView = status
             setContentView(root)
-
             // Defer fullscreen until after setContentView and view attachment
             window.decorView.post { enterFullscreen() }
-
-            mainHandler.postDelayed(timeoutRunnable, 7_000L)
-
-            thread(isDaemon = true) {
-                val result = fetchCurrentLiveVideoId()
-                runOnUiThread {
-                    if (isFinishing || isDestroyed) return@runOnUiThread
-                    if (!hasFinishedFetch.compareAndSet(false, true)) return@runOnUiThread
-                    mainHandler.removeCallbacks(timeoutRunnable)
-
-                    if (result.videoId != null) {
-                        currentVideoId = result.videoId
-                        startWebViewPlayer(result.videoId)
-                    } else {
-                        Log.w(logTag, "Fallback triggered: ${result.reason}")
-                        openInYouTubeAndFinish(
-                            url = fallbackUrl,
-                            toastMessage = "${result.reason} — opening 8TV News channel."
-                        )
-                    }
-                }
-            }
         } catch (t: Throwable) {
             Log.e(logTag, "Fatal error in onCreate", t)
             showFatalError(t)
         }
+    }
+
+    override fun onNewIntent(intent: Intent?) {
+        super.onNewIntent(intent)
+        if (intent != null) {
+            setIntent(intent)
+            if (intent.getBooleanExtra(EXTRA_FROM_BOOT, false)) {
+                fromBoot = true
+                bootWifiRetries = 0
+            }
+        }
+    }
+
+    private fun buildWaitingContainer(): LinearLayout {
+        val pad = dp(32)
+        val column = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setPadding(pad, pad, pad, pad)
+        }
+
+        val status = TextView(this).apply {
+            text = "Connecting to 8TV Mandarin News..."
+            textSize = 24f
+            gravity = Gravity.CENTER
+            setTextColor(Color.WHITE)
+        }
+        val detail = TextView(this).apply {
+            text = "Waiting for stream check..."
+            textSize = 15f
+            gravity = Gravity.CENTER
+            setTextColor(Color.parseColor("#B8C0D4"))
+            setPadding(0, dp(10), 0, dp(24))
+        }
+
+        val buttonRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+        }
+        val retryBtn = createPillButton("Check Now") {
+            bootWifiRetries = 0
+            startLiveCheck()
+        }
+        val openBtn = createPillButton("Open in YouTube") {
+            val targetUrl = currentVideoId?.let {
+                "https://www.youtube.com/watch?v=$it"
+            } ?: fallbackUrl
+            openInYouTubeAndFinish(targetUrl)
+        }
+        val btnParams = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply {
+            setMargins(dp(8), dp(4), dp(8), dp(4))
+        }
+        buttonRow.addView(retryBtn, btnParams)
+        buttonRow.addView(openBtn, btnParams)
+
+        column.addView(status)
+        column.addView(detail)
+        column.addView(buttonRow)
+
+        statusView = status
+        detailView = detail
+        checkNowBtn = retryBtn
+        return column
+    }
+
+    private fun ensureWaitingUiVisible(title: String, detail: String) {
+        val root = rootLayout ?: return
+        val waiting = waitingContainer ?: return
+        if (waiting.parent == null) {
+            root.removeAllViews()
+            root.setBackgroundColor(Color.parseColor("#141824"))
+            root.addView(
+                waiting,
+                FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT
+                )
+            )
+            checkNowBtn?.requestFocus()
+        }
+        statusView?.text = title
+        detailView?.text = detail
+    }
+
+    private fun startLiveCheck() {
+        if (hasOpenedExternal.get() || isFinishing || isDestroyed) return
+
+        cancelScheduledWork()
+        disconnectActiveConnectionAsync()
+        destroyWebView()
+        currentVideoId = null
+
+        val attempt = checkAttempt.incrementAndGet()
+        ensureWaitingUiVisible(
+            title = "Checking 8TV Mandarin News...",
+            detail = "Current time (MYT): ${currentTimeMyt()}"
+        )
+
+        val timeout = Runnable {
+            if (checkAttempt.get() != attempt || !isResumed || isFinishing || isDestroyed) {
+                return@Runnable
+            }
+            checkAttempt.incrementAndGet()
+            Log.w(logTag, "Hard timeout hit after 7s")
+            disconnectActiveConnectionAsync()
+            handleNoStream(reason = "Timed out finding live link", isNetworkError = true)
+        }
+        activeTimeout = timeout
+        mainHandler.postDelayed(timeout, fetchTimeoutMs)
+
+        thread(isDaemon = true) {
+            val result = fetchCurrentLiveVideoId(attempt)
+            runOnUiThread {
+                if (checkAttempt.get() != attempt || !isResumed || isFinishing || isDestroyed) {
+                    return@runOnUiThread
+                }
+                cancelTimeoutOnly()
+
+                if (result.videoId != null) {
+                    currentVideoId = result.videoId
+                    startWebViewPlayer(result.videoId)
+                } else {
+                    Log.w(logTag, "No live video: ${result.reason}")
+                    handleNoStream(reason = result.reason, isNetworkError = result.isNetworkError)
+                }
+            }
+        }
+    }
+
+    private fun handleNoStream(reason: String, isNetworkError: Boolean) {
+        if (hasOpenedExternal.get() || !isResumed || isFinishing || isDestroyed) return
+
+        val after8Pm = isAfter8PmMyt()
+        if (after8Pm) {
+            // Give a cold-booted TV up to 3 quick retries if Wi-Fi is still connecting
+            if (fromBoot && isNetworkError && bootWifiRetries < maxBootWifiRetries) {
+                bootWifiRetries += 1
+                scheduleRetry(
+                    title = "Waiting for TV network ($bootWifiRetries/$maxBootWifiRetries)...",
+                    reason = reason,
+                    delayMs = bootWifiRetryMs,
+                    redirectNote = "Will redirect to YouTube if still unavailable"
+                )
+                return
+            }
+
+            openInYouTubeAndFinish(
+                url = fallbackUrl,
+                toastMessage = "$reason — opening 8TV News channel."
+            )
+            return
+        }
+
+        // Before 8:00 PM MYT: never redirect, keep refreshing every 15 seconds
+        scheduleRetry(
+            title = "Waiting for 8TV Mandarin News livestream...",
+            reason = reason,
+            delayMs = retryIntervalMs,
+            redirectNote = "Starts at 8:00 PM MYT (no redirect before 8:00 PM)"
+        )
+    }
+
+    private fun scheduleRetry(
+        title: String,
+        reason: String,
+        delayMs: Long,
+        redirectNote: String
+    ) {
+        cancelScheduledWork()
+        val targetMs = System.currentTimeMillis() + delayMs
+
+        val countdown = object : Runnable {
+            override fun run() {
+                if (!isResumed || hasOpenedExternal.get() || isFinishing || isDestroyed) return
+                val remainingMs = targetMs - System.currentTimeMillis()
+                val secs = if (remainingMs > 0) ((remainingMs + 999L) / 1000L) else 0L
+                ensureWaitingUiVisible(
+                    title = title,
+                    detail = "$reason\n$redirectNote\nTime: ${currentTimeMyt()}  •  Retrying in ${secs}s..."
+                )
+                if (remainingMs > 0) {
+                    mainHandler.postDelayed(this, 1_000L)
+                }
+            }
+        }
+        activeCountdown = countdown
+        countdown.run()
+
+        val retry = Runnable {
+            if (isResumed && !hasOpenedExternal.get() && !isFinishing && !isDestroyed) {
+                startLiveCheck()
+            }
+        }
+        activeRetry = retry
+        mainHandler.postDelayed(retry, delayMs)
+    }
+
+    private fun isAfter8PmMyt(): Boolean {
+        val cal = Calendar.getInstance(malaysiaTz)
+        return cal.get(Calendar.HOUR_OF_DAY) >= cutoffHourMyt
+    }
+
+    private fun currentTimeMyt(): String {
+        val fmt = SimpleDateFormat("h:mm:ss a", Locale.US)
+        fmt.timeZone = malaysiaTz
+        return fmt.format(Date())
     }
 
     private fun showFatalError(t: Throwable) {
@@ -239,37 +444,28 @@ class MainActivity : Activity() {
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && request?.isForMainFrame == true) {
                             val desc = error?.description?.toString() ?: "WebView error"
                             Log.e(logTag, "Main-frame WebView error: $desc")
-                            openInYouTubeAndFinish(
-                                url = "https://www.youtube.com/watch?v=$videoId",
-                                toastMessage = "Player error — opening YouTube app."
-                            )
+                            if (currentVideoId != videoId) return
+                            if (isAfter8PmMyt()) {
+                                openInYouTubeAndFinish(
+                                    url = "https://www.youtube.com/watch?v=$videoId",
+                                    toastMessage = "Player error — opening YouTube app."
+                                )
+                            } else {
+                                destroyWebView()
+                                currentVideoId = null
+                                handleNoStream("Player error: $desc", isNetworkError = true)
+                            }
                         }
                     }
                 }
             }
             createdWebView = wv
 
-            val fallbackBtn = Button(this).apply {
-                text = "Open in YouTube"
-                textSize = 13f
-                isAllCaps = false
-                setTextColor(Color.WHITE)
-                setPadding(dp(14), dp(8), dp(14), dp(8))
-                isFocusable = true
-                minHeight = 0
-                minimumHeight = 0
-                minWidth = 0
-                minimumWidth = 0
-                applyButtonStyle(this, false)
-                setOnFocusChangeListener { v, hasFocus ->
-                    applyButtonStyle(v as Button, hasFocus)
-                }
-                setOnClickListener {
-                    val targetUrl = currentVideoId?.let {
-                        "https://www.youtube.com/watch?v=$it"
-                    } ?: fallbackUrl
-                    openInYouTubeAndFinish(targetUrl)
-                }
+            val fallbackBtn = createPillButton("Open in YouTube") {
+                val targetUrl = currentVideoId?.let {
+                    "https://www.youtube.com/watch?v=$it"
+                } ?: fallbackUrl
+                openInYouTubeAndFinish(targetUrl)
             }
 
             container.addView(
@@ -318,10 +514,14 @@ class MainActivity : Activity() {
                 createdWebView?.destroy()
             } catch (_: Throwable) {
             }
-            openInYouTubeAndFinish(
-                url = "https://www.youtube.com/watch?v=$videoId",
-                toastMessage = "WebView failed (${t.javaClass.simpleName}) — opening YouTube."
-            )
+            if (isAfter8PmMyt()) {
+                openInYouTubeAndFinish(
+                    url = "https://www.youtube.com/watch?v=$videoId",
+                    toastMessage = "WebView failed (${t.javaClass.simpleName}) — opening YouTube."
+                )
+            } else {
+                handleNoStream("WebView failed (${t.javaClass.simpleName})", isNetworkError = false)
+            }
         }
     }
 
@@ -394,17 +594,23 @@ class MainActivity : Activity() {
         fun onPlayerError(code: Int) {
             Log.w(logTag, "YouTube IFrame player error code=$code")
             runOnUiThread {
-                if (isFinishing || isDestroyed) return@runOnUiThread
+                if (isFinishing || isDestroyed || currentVideoId != videoId) return@runOnUiThread
                 val reason = when (code) {
                     101, 150 -> "Embed disabled by channel (error $code)"
                     153 -> "Embed rejected (error 153)"
                     100 -> "Stream unavailable (error 100)"
                     else -> "Player error $code"
                 }
-                openInYouTubeAndFinish(
-                    url = "https://www.youtube.com/watch?v=$videoId",
-                    toastMessage = "$reason — opening YouTube app."
-                )
+                if (isAfter8PmMyt()) {
+                    openInYouTubeAndFinish(
+                        url = "https://www.youtube.com/watch?v=$videoId",
+                        toastMessage = "$reason — opening YouTube app."
+                    )
+                } else {
+                    destroyWebView()
+                    currentVideoId = null
+                    handleNoStream(reason, isNetworkError = false)
+                }
             }
         }
     }
@@ -468,15 +674,25 @@ class MainActivity : Activity() {
         }
     }
 
-    override fun onPause() {
-        webView?.onPause()
-        super.onPause()
-    }
-
     override fun onResume() {
         super.onResume()
+        isResumed = true
         webView?.onResume()
         window.decorView.post { enterFullscreen() }
+        if (webView == null && !hasOpenedExternal.get()) {
+            startLiveCheck()
+        }
+    }
+
+    override fun onPause() {
+        isResumed = false
+        webView?.onPause()
+        if (webView == null) {
+            checkAttempt.incrementAndGet()
+            cancelScheduledWork()
+            disconnectActiveConnectionAsync()
+        }
+        super.onPause()
     }
 
     @Deprecated("Deprecated in Java")
@@ -490,17 +706,32 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
-        hasFinishedFetch.set(true)
+        isResumed = false
+        checkAttempt.incrementAndGet()
         hasOpenedExternal.set(true)
-        mainHandler.removeCallbacks(timeoutRunnable)
+        cancelScheduledWork()
         disconnectActiveConnectionAsync()
         destroyWebView()
         super.onDestroy()
     }
 
+    private fun cancelTimeoutOnly() {
+        activeTimeout?.let { mainHandler.removeCallbacks(it) }
+        activeTimeout = null
+    }
+
+    private fun cancelScheduledWork() {
+        cancelTimeoutOnly()
+        activeRetry?.let { mainHandler.removeCallbacks(it) }
+        activeRetry = null
+        activeCountdown?.let { mainHandler.removeCallbacks(it) }
+        activeCountdown = null
+    }
+
     private fun destroyWebView() {
         val wv = webView ?: return
         webView = null
+        playerContainer = null
         try {
             hideCustomView()
             wv.stopLoading()
@@ -522,6 +753,26 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun createPillButton(label: String, onClick: () -> Unit): Button {
+        return Button(this).apply {
+            text = label
+            textSize = 13f
+            isAllCaps = false
+            setTextColor(Color.WHITE)
+            setPadding(dp(16), dp(8), dp(16), dp(8))
+            isFocusable = true
+            minHeight = 0
+            minimumHeight = 0
+            minWidth = 0
+            minimumWidth = 0
+            applyButtonStyle(this, false)
+            setOnFocusChangeListener { v, hasFocus ->
+                applyButtonStyle(v as Button, hasFocus)
+            }
+            setOnClickListener { onClick() }
+        }
+    }
+
     private fun applyButtonStyle(button: Button, focused: Boolean) {
         val drawable = GradientDrawable().apply {
             cornerRadius = dp(20).toFloat()
@@ -538,15 +789,15 @@ class MainActivity : Activity() {
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
 
-    private fun updateStatus(message: String) {
+    private fun updateDetail(attempt: Int, message: String) {
         runOnUiThread {
-            if (!hasFinishedFetch.get() && !isFinishing && !isDestroyed) {
-                statusView?.text = message
+            if (checkAttempt.get() == attempt && !isFinishing && !isDestroyed) {
+                detailView?.text = message
             }
         }
     }
 
-    private fun fetchCurrentLiveVideoId(): FetchResult {
+    private fun fetchCurrentLiveVideoId(attempt: Int): FetchResult {
         var conn: HttpURLConnection? = null
         val startMs = System.currentTimeMillis()
 
@@ -566,7 +817,7 @@ class MainActivity : Activity() {
 
             val code = conn.responseCode
             val finalUrl = conn.url.toString()
-            Log.d(logTag, "HTTP $code, finalUrl=$finalUrl")
+            Log.d(logTag, "Attempt #$attempt HTTP $code, finalUrl=$finalUrl")
 
             if (code !in 200..299) {
                 return FetchResult(null, "HTTP $code")
@@ -579,7 +830,7 @@ class MainActivity : Activity() {
                 return FetchResult(it, "Redirect")
             }
 
-            updateStatus("Scanning live page (HTTP $code)...")
+            updateDetail(attempt, "Scanning live page (HTTP $code)...")
 
             BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { reader ->
                 val buffer = CharArray(8192)
@@ -588,9 +839,13 @@ class MainActivity : Activity() {
                 var lastReportChars = 0
                 val maxChars = 1_500_000
 
-                while (totalChars < maxChars && !hasFinishedFetch.get()) {
+                while (totalChars < maxChars && checkAttempt.get() == attempt) {
                     if (System.currentTimeMillis() - startMs >= 6_000L) {
-                        return FetchResult(null, "Scan timed out (${totalChars / 1024} KB read)")
+                        return FetchResult(
+                            null,
+                            "Scan timed out (${totalChars / 1024} KB read)",
+                            isNetworkError = true
+                        )
                     }
 
                     val read = reader.read(buffer)
@@ -610,15 +865,16 @@ class MainActivity : Activity() {
 
                     if (totalChars - lastReportChars >= 100_000) {
                         lastReportChars = totalChars
-                        updateStatus("Scanning live page (${totalChars / 1024} KB)...")
+                        updateDetail(attempt, "Scanning live page (${totalChars / 1024} KB)...")
                     }
                 }
 
-                FetchResult(null, "Live ID not found (${totalChars / 1024} KB read)")
+                FetchResult(null, "No active stream found yet (${totalChars / 1024} KB read)")
             }
         } catch (t: Throwable) {
             Log.e(logTag, "Fetch error", t)
-            FetchResult(null, "${t.javaClass.simpleName}: ${t.message ?: "error"}")
+            val isNetErr = t is UnknownHostException || t is ConnectException || t is SocketException
+            FetchResult(null, "${t.javaClass.simpleName}: ${t.message ?: "error"}", isNetworkError = isNetErr)
         } finally {
             activeConn = null
             try {
@@ -630,6 +886,9 @@ class MainActivity : Activity() {
 
     private fun openInYouTubeAndFinish(url: String, toastMessage: String? = null) {
         if (!hasOpenedExternal.compareAndSet(false, true)) return
+        checkAttempt.incrementAndGet()
+        cancelScheduledWork()
+        disconnectActiveConnectionAsync()
         if (toastMessage != null) {
             Toast.makeText(this, toastMessage, Toast.LENGTH_LONG).show()
         }
